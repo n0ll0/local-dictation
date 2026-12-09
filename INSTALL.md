@@ -6,7 +6,7 @@ terminal is `setup.cmd`, and you never type anything into it.
 
 What you are installing: push-to-talk dictation that runs entirely on this
 computer. Audio never leaves the machine. Internet is used once, to download
-a speech model of about 460 MB, during the first start of the app itself.
+a speech model of about 470 MB, during the first start of the app itself.
 
 ## Step 1. Install Python
 
@@ -42,10 +42,10 @@ skips what is already done.
 
 ## Step 4. Double-click start.cmd and talk
 
-A console window opens. First start downloads the model, roughly 460 MB,
-one time. The window looks frozen while it works. It is fine. Give it
-minutes, not seconds. You will see lines like `model ready in ...` when the
-transcriber is up.
+A console window opens. First start downloads the model, roughly 470 MB,
+plus a small voice-activity model, one time. The window looks frozen while it
+works. It is fine. Give it minutes, not seconds. You will see lines like
+`model ready in ...` when the transcriber is up.
 
 Then, with the console sitting wherever is convenient:
 
@@ -83,8 +83,14 @@ these settings. Delete the file and every setting returns to default.
 
 - `hotkey` and `cancel_hotkey` change the key combinations. Formats like
   `ctrl+shift+d` work in the same way.
-- `model: base` transcribes three times faster but makes many more mistakes
-  in Estonian. The TalTech Estonian fine-tune is the accuracy default.
+- `model` picks the weights and the engine. The default is the q4 GGML
+  Estonian fine-tune, run by whisper.cpp. `"model": "base"` transcribes three
+  times faster but makes many more mistakes in Estonian, and switches to the
+  Faster-Whisper engine. A `:ct2` spec does the same for the full TalTech
+  model.
+- `vad_model` is the small voice-activity model whisper.cpp uses to ignore
+  silence. Leave it alone unless the log says it is unavailable; set it to `""`
+  to transcribe without it.
 - `diameter` is the listening blob's size on screen, in pixels.
 - `overlay_preview: true` shows the words in the blob while you speak, at
   the cost of slower final transcription.

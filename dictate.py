@@ -13,20 +13,30 @@ Everything is local: audio never leaves the machine.
 from __future__ import annotations
 
 import argparse
+import base64
+import copy
 import ctypes
+import io
 import json
+import math
 import os
 import queue
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
+import wave as wave_module
 from ctypes import wintypes
 from dataclasses import dataclass, field
+from typing import Callable
 
 import numpy as np
 import sounddevice as sd
 
-from feedback import Feedback, LevelSink, NullFeedback, OverlayConfig, WordTiming
+from feedback import Feedback, LevelSink, NullFeedback, OverlayConfig, TrayIcon, WordTiming
+
+__version__ = "0.3.0"
 
 SAMPLE_RATE = 16000
 FRAME_MS = 100
@@ -40,6 +50,97 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("HF_HOME", os.path.join(APP_DIR, "huggingface"))
 
 CFG_PATH = os.path.join(APP_DIR, "config.json")
+LOG_PATH = os.path.join(APP_DIR, "dictate.log")
+
+# --------------------------------------------------------------------------
+# Versatile, verbose logging
+# --------------------------------------------------------------------------
+
+_LOG_LEVELS = {"DEBUG": 0, "INFO": 1, "WARN": 2, "ERROR": 3}
+_LOG_LEVEL = "INFO"  # overridden by config / --verbose
+
+
+def _log_level() -> int:
+    return _LOG_LEVELS.get(_LOG_LEVEL, 1)
+
+
+def set_log_level(name: str) -> None:
+    """Set the global log level. One of DEBUG, INFO, WARN, ERROR."""
+    global _LOG_LEVEL
+    if name.upper() in _LOG_LEVELS:
+        _LOG_LEVEL = name.upper()
+
+
+class Logger:
+    """Thread-safe logger that writes to both the console and dictate.log.
+
+    Each line carries a timestamp, log level, and the app version so that
+    support issues can be traced back to a specific build.
+    """
+
+    _lock = threading.Lock()
+    _log_file = None
+
+    @classmethod
+    def _open_file(cls) -> None:
+        if cls._log_file is None:
+            try:
+                cls._log_file = open(LOG_PATH, "a", encoding="utf-8")
+            except Exception:
+                cls._log_file = None
+
+    @classmethod
+    def log(cls, msg: str, level: str = "INFO") -> None:
+        """Emit a log line to console and file.
+
+        level: DEBUG | INFO | WARN | ERROR. Lines below the current threshold
+        are suppressed.
+        """
+        if _LOG_LEVELS.get(level, 1) < _log_level():
+            return
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{ts}] v{__version__} [{level}] {msg}"
+        with cls._lock:
+            print(line, flush=True)
+            cls._open_file()
+            if cls._log_file is not None:
+                try:
+                    cls._log_file.write(line + "\n")
+                    cls._log_file.flush()
+                except Exception:
+                    pass
+
+    @classmethod
+    def debug(cls, msg: str) -> None:
+        cls.log(msg, "DEBUG")
+
+    @classmethod
+    def info(cls, msg: str) -> None:
+        cls.log(msg, "INFO")
+
+    @classmethod
+    def warn(cls, msg: str) -> None:
+        cls.log(msg, "WARN")
+
+    @classmethod
+    def error(cls, msg: str) -> None:
+        cls.log(msg, "ERROR")
+
+    @classmethod
+    def close(cls) -> None:
+        with cls._lock:
+            if cls._log_file is not None:
+                try:
+                    cls._log_file.close()
+                except Exception:
+                    pass
+                cls._log_file = None
+
+
+def log(msg: str) -> None:
+    """Backward-compatible shorthand for Logger.info."""
+    Logger.info(msg)
+
 
 DEFAULTS = {
     "hotkey": "ctrl+alt+t",
@@ -57,7 +158,35 @@ DEFAULTS = {
     # real: a 5 s utterance takes ~2.4 s, which is what the "transcribing..."
     # state exists for. Use "base" or "small" in config.json if you would
     # rather have the speed.
-    "model": "TalTechNLP/whisper-large-v3-turbo-et-verbatim:ct2",
+    #
+    # This spec names a whisper.cpp GGML file, so it loads through the
+    # whisper.cpp backend (pywhispercpp), not faster-whisper. The q4_0
+    # quantization keeps the full large-v3-turbo accuracy at ~470 MB instead of
+    # the ~1.7 GB the float model needs. A `:ct2` spec still routes to
+    # faster-whisper, so both front ends stay one config entry away.
+    "model": "ggml-model-q4_0.bin",
+    # The default q4 file lives beside the app on the D drive
+    # (D:\local-dictation\ggml-model-q4_0.bin) and is mapped straight into
+    # memory from that path; nothing is copied to the C drive. To load from
+    # Hugging Face instead (cached once on the D drive via HF_HOME), use a spec
+    # like "Aivo/...:ggml-model-q4_0.bin". A `:ct2` spec or a bare size still
+    # routes to the faster-whisper backend.
+    # Silero VAD for the whisper.cpp path (~0.9 MB). The fine-tune hallucinates
+    # silence without one (the model card measured up to 80 false words/min),
+    # Resolved from the D-drive HF cache (HF_HOME is kept on the D drive); set to
+    # "" to transcribe without VAD.
+    "vad_model": "ggml-org/silero-v5.1.2:ggml-silero-v5.1.2.bin",
+    # Known model specs the user can switch between from the tray menu.
+    # Keys are menu labels, values are model specs. A spec prefixed with
+    # "openrouter:" is a cloud model transcribed via the OpenRouter API
+    # (audio leaves the machine); anything else is a local model.
+    # The first entry is the default.
+    "model_specs": {
+        "q4 GGML": "ggml-model-q4_0.bin",
+        "TalTech ct2": "TalTechNLP/whisper-large-v3-turbo-et-verbatim:ct2",
+        "base": "base",
+        "small": "small",
+    },
     # Pinned rather than "auto": it skips the language-detection pass, which is
     # worth ~2x on this model, and the fine-tune reads English correctly anyway.
     "language": "et",
@@ -76,6 +205,26 @@ DEFAULTS = {
         "Terminid: repository, commit, branch, build, deployment, API, "
         "machine learning, neural network, TypeScript, Python."
     ),
+    # Path to a file containing the OpenRouter API key (one line, no wrapper).
+    # Used by any cloud (openrouter:) model spec.
+    "openrouter_api_key_file": r"D:\OPENROUTER - Laptop key.txt",
+    # System prompt sent with every cloud transcription, so the user can ask
+    # the model to format the transcript however they like.
+    "openrouter_prompt": (
+        "You are a transcription assistant. Transcribe the provided audio "
+        "into clean, well-structured text. Use proper punctuation, capitalise "
+        "sentences, and break into paragraphs where natural. Do not add "
+        "commentary - return only the transcript."
+    ),
+    # OpenRouter API base URL.
+    "openrouter_base_url": "https://openrouter.ai/api/v1",
+    # Whether to fetch the OpenRouter model catalog at startup and add
+    # audio-input models to the switch-model menu.
+    "openrouter_fetch_models": True,
+    # Only list free models (pricing.prompt == "0") when fetching.
+    "openrouter_free_only": True,
+    # Max number of fetched cloud models to add to the menu.
+    "openrouter_max_models": 12,
 }
 
 
@@ -84,6 +233,8 @@ class Config:
     hotkey: str = DEFAULTS["hotkey"]
     cancel_hotkey: str = DEFAULTS["cancel_hotkey"]
     model: str = DEFAULTS["model"]
+    vad_model: str = DEFAULTS["vad_model"]
+    model_specs: dict = field(default_factory=lambda: dict(DEFAULTS["model_specs"]))
     device: str = DEFAULTS["device"]
     compute_type: str = DEFAULTS["compute_type"]
     language: str = DEFAULTS["language"]
@@ -96,6 +247,12 @@ class Config:
     preview_min_tail_s: float = DEFAULTS["preview_min_tail_s"]
     preview_max_tail_s: float = DEFAULTS["preview_max_tail_s"]
     initial_prompt: str = DEFAULTS["initial_prompt"]
+    openrouter_api_key_file: str = DEFAULTS["openrouter_api_key_file"]
+    openrouter_prompt: str = DEFAULTS["openrouter_prompt"]
+    openrouter_base_url: str = DEFAULTS["openrouter_base_url"]
+    openrouter_fetch_models: bool = DEFAULTS["openrouter_fetch_models"]
+    openrouter_free_only: bool = DEFAULTS["openrouter_free_only"]
+    openrouter_max_models: int = DEFAULTS["openrouter_max_models"]
     extra: dict = field(default_factory=dict)
 
     def overlay_config(self) -> OverlayConfig:
@@ -109,6 +266,21 @@ class Config:
             max_tail_s=self.preview_max_tail_s,
         )
 
+    def save_model(self, spec: str) -> None:
+        """Persist a tray-selected model without overwriting other settings."""
+        path = getattr(self, "_config_path", CFG_PATH)
+        data = {}
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        data["model"] = spec
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp, path)
+        self.model = spec
+
     @classmethod
     def load(cls, path: str = CFG_PATH) -> "Config":
         data = dict(DEFAULTS)
@@ -118,6 +290,7 @@ class Config:
         known = {f for f in cls.__dataclass_fields__ if f != "extra"}
         cfg = cls(**{k: v for k, v in data.items() if k in known})
         cfg.extra = {k: v for k, v in data.items() if k not in known}
+        cfg._config_path = path
         return cfg
 
 
@@ -672,7 +845,38 @@ def resolve_model(spec: str) -> str:
     return os.path.join(local, sub) if sub else local
 
 
-class Transcriber:
+def is_whispercpp_model(spec: str) -> bool:
+    """Does this spec name a whisper.cpp GGML/GGUF weight file?
+
+    The Estonian fine-tune publishes two interchangeable front ends: a
+    CTranslate2 tree for faster-whisper and a `.bin` GGML file for whisper.cpp.
+    The latter is where the q4 quantization lives, so a spec that points at one
+    selects the whisper.cpp backend however it is spelled.
+    """
+    s = spec.strip().lower()
+    return s.endswith(".bin") or s.endswith(".gguf")
+
+
+def resolve_whispercpp_model(spec: str) -> str:
+    """Turn a whisper.cpp model spec into a local `.bin`/`.gguf` path.
+
+    Accepts a path that already exists, a bare filename beside the app, or
+    `org/name:file.bin` to download on first use.
+    """
+    if os.path.isfile(spec):
+        return spec
+    beside = os.path.join(APP_DIR, spec)
+    if os.path.isfile(beside):
+        return beside
+    repo, _, filename = spec.partition(":")
+    if not filename:
+        raise ValueError(
+            f"whisper.cpp model spec needs org/name:file.bin, got {spec!r}")
+    from huggingface_hub import hf_hub_download
+    return hf_hub_download(repo_id=repo, filename=filename)
+
+
+class FasterWhisperTranscriber:
     """Lazily-loaded faster-whisper model. Loads off the hotkey path so the
     first press after startup is not several seconds slower than the rest."""
 
@@ -700,6 +904,19 @@ class Transcriber:
             log(f"MODEL LOAD FAILED: {exc}")
         finally:
             self._ready.set()
+
+    def unload(self) -> None:
+        """Drop the loaded model to free RAM. Safe to call from any thread."""
+        with self._lock:
+            self._model = None
+        self._ready.clear()
+        log("model unloaded")
+
+    def load(self) -> None:
+        """(Re)load the model. Runs in a background thread; use wait_ready()
+        to block until it's ready."""
+        threading.Thread(target=self._load, daemon=True,
+                         name="whisper-load").start()
 
     def wait_ready(self, timeout: float = 300) -> bool:
         return self._ready.wait(timeout)
@@ -767,6 +984,511 @@ class Transcriber:
         return tuple(out)
 
 
+class WhisperCppTranscriber:
+    """whisper.cpp backend, for the q4 GGML weights.
+
+    Same interface as FasterWhisperTranscriber. The whisper.cpp bindings hand
+    back whole segments, not word timestamps, so the preview spreads each
+    segment's span across its words; the final pass never uses them.
+
+    Runs on CPU via pywhispercpp. GPU acceleration via Intel Iris Xe
+    SYCL/OpenCL backend requires resolving MKL DLL dependency issues
+    on Windows (see decisions.tsv for details).
+    """
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self._model = None
+        self._vad_path: str | None = None
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+        threading.Thread(target=self._load, daemon=True, name="whisper-load").start()
+
+    def _load(self) -> None:
+        try:
+            from pywhispercpp.model import Model
+            spec = self.cfg.model
+            log(f"loading whisper.cpp model '{spec}' on CPU - first run loads it")
+            t0 = time.monotonic()
+            self._model = Model(
+                resolve_whispercpp_model(spec),
+                print_progress=False,
+                print_timestamps=False,
+                print_special=False,
+                print_realtime=False,
+                redirect_whispercpp_logs_to=None,
+                context_params={"use_gpu": False},
+            )
+            # Resolved once here, not on every preview pass: the HF lookup is
+            # cached, but it is still a filesystem/network round trip we do not
+            # want inside the preview's duty-cycle budget. A missing VAD model
+            # downgrades to no-VAD; it must not fail the model load.
+            try:
+                self._vad_path = (
+                    resolve_whispercpp_model(self.cfg.vad_model)
+                    if self.cfg.vad_model else None)
+            except Exception as exc:  # noqa: BLE001
+                log(f"VAD model unavailable, transcribing without VAD: {exc}")
+                self._vad_path = None
+            log(f"model ready in {time.monotonic() - t0:.1f}s")
+        except Exception as exc:  # noqa: BLE001
+            log(f"MODEL LOAD FAILED: {exc}")
+        finally:
+            self._ready.set()
+
+    def unload(self) -> None:
+        """Drop the loaded model to free RAM. Safe to call from any thread."""
+        with self._lock:
+            self._model = None
+        self._ready.clear()
+        log("model unloaded")
+
+    def load(self) -> None:
+        """(Re)load the model. Runs in a background thread; use wait_ready()
+        to block until it's ready."""
+        threading.Thread(target=self._load, daemon=True,
+                         name="whisper-load").start()
+
+    def wait_ready(self, timeout: float = 300) -> bool:
+        return self._ready.wait(timeout)
+
+    @property
+    def ready(self) -> bool:
+        return self._model is not None
+
+    def _language(self) -> str:
+        return "" if self.cfg.language == "auto" else self.cfg.language
+
+    def _decode_params(self, *, greedy_best_of: int, use_prompt: bool,
+                       use_vad: bool) -> dict:
+        """Every knob, set explicitly on every call.
+
+        pywhispercpp mutates a long-lived params object rather than starting
+        from defaults, so a knob omitted here would silently inherit whatever
+        the previous pass set. The final pass and the preview differ in three
+        of them, and a recording can run either order, so nothing is left out.
+
+        The fine-tune hallucinates on silence without VAD (the model card
+        measured up to 80 false words/min of non-speech) and the faster-whisper
+        path already ran one, so the whisper.cpp path does too when it can.
+        """
+        vad_path = self._vad_path or ""
+        vad = use_vad and bool(self._vad_path)
+        return {
+            "language": self._language(),
+            "greedy": {"best_of": greedy_best_of},
+            "initial_prompt": (self.cfg.initial_prompt
+                               if use_prompt and self.cfg.initial_prompt else ""),
+            "vad": vad,
+            "vad_model_path": vad_path,
+        }
+
+    def transcribe(self, audio: np.ndarray) -> str:
+        if self._model is None:
+            self.wait_ready(300)
+        if self._model is None:
+            raise RuntimeError("whisper model failed to load")
+        kwargs = self._decode_params(
+            greedy_best_of=5, use_prompt=True, use_vad=True)
+        with self._lock:
+            segments = self._model.transcribe(audio, **kwargs)
+        text = " ".join(s.text.strip() for s in segments if s.text.strip()).strip()
+        log(f"transcribed {len(audio) / SAMPLE_RATE:.1f}s audio -> {len(text)} chars")
+        return text
+
+    def transcribe_words(self, audio: np.ndarray,
+                         use_prompt: bool = False) -> tuple:
+        if self._model is None:
+            self.wait_ready(300)
+        if self._model is None:
+            raise RuntimeError("whisper model failed to load")
+        kwargs = self._decode_params(
+            greedy_best_of=1, use_prompt=use_prompt, use_vad=True)
+        with self._lock:
+            segments = self._model.transcribe(audio, **kwargs)
+        return _segment_words(segments)
+
+
+def _segment_words(segments) -> tuple:
+    """Spread each segment's span across its words.
+
+    The bindings hand back whole segments, so word boundaries are inferred by
+    character count. The preview only needs plausible monotonic times; it
+    recomputes every pass and the final transcript ignores these entirely.
+    """
+    out = []
+    for seg in segments:
+        words = (seg.text or "").split()
+        if not words:
+            continue
+        start = seg.t0 / 100.0
+        span = max(seg.t1 / 100.0 - start, 0.0)
+        weights = [len(w) for w in words]
+        total = sum(weights) or 1
+        t = start
+        for word, weight in zip(words, weights):
+            width = span * weight / total
+            out.append(WordTiming(word, t, t + width))
+            t += width
+    return tuple(out)
+
+
+class OpenRouterTranscriber:
+    """Cloud transcription via OpenRouter.
+
+    Sends the captured audio (base64-encoded WAV) to an OpenRouter model that
+    accepts audio input, along with a system prompt so the user can ask the
+    model to format the transcript however they like. No model is ever loaded
+    locally - audio leaves the machine, which is the whole point of the
+    cloud switch.
+
+    Implements the same `transcribe(audio)` / `transcribe_words(audio)`
+    interface as the local backends so it plugs straight into `Transcriber`.
+    """
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        # Strip the "openrouter:" prefix to get the model id.
+        self._model = cfg.model[len("openrouter:"):]
+        self._ready = threading.Event()
+        self._ready.set()  # nothing to load locally; ready immediately
+        Logger.info(f"OpenRouterTranscriber ready for model {self._model!r}")
+
+    def unload(self) -> None:
+        """No-op for API compatibility - there is no local model to drop."""
+        Logger.debug("OpenRouterTranscriber.unload() called (no-op)")
+
+    def load(self) -> None:
+        """No-op for API compatibility - nothing to load."""
+        Logger.debug("OpenRouterTranscriber.load() called (no-op)")
+
+    def wait_ready(self, timeout: float = 300) -> bool:
+        return True
+
+    @property
+    def ready(self) -> bool:
+        return True
+
+    def _api_key(self) -> str:
+        path = self.cfg.openrouter_api_key_file
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                key = fh.read().strip()
+            Logger.debug(f"OpenRouter API key loaded from {path} "
+                         f"(len={len(key)})")
+            return key
+        except FileNotFoundError:
+            raise RuntimeError(
+                f"OpenRouter API key file not found: {path}. "
+                "Create it with your key on the first line, or point "
+                "openrouter_api_key_file at it in config.json.")
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"could not read OpenRouter API key file {path}: {exc}")
+
+    def _audio_wav_bytes(self, audio: np.ndarray) -> bytes:
+        """Encode float32 mono 16 kHz audio as a WAV in memory."""
+        pcm = np.clip(audio, -1.0, 1.0)
+        pcm = (pcm * 32767.0).astype("<i2")
+        buf = io.BytesIO()
+        with wave_module.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SAMPLE_RATE)
+            w.writeframes(pcm.tobytes())
+        return buf.getvalue()
+
+    def transcribe(self, audio: np.ndarray) -> str:
+        if audio.size == 0:
+            Logger.debug("OpenRouter transcribe: empty audio, returning")
+            return ""
+        wav_bytes = self._audio_wav_bytes(audio)
+        b64 = base64.b64encode(wav_bytes).decode("ascii")
+        Logger.debug(f"OpenRouter transcribe: {len(audio)/SAMPLE_RATE:.1f}s audio, "
+                     f"{len(b64)} base64 chars, model={self._model!r}")
+
+        messages = [
+            {
+                "role": "system",
+                "content": self.cfg.openrouter_prompt or "",
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Transcribe this audio:"},
+                    {"type": "input_audio", "input_audio": {
+                        "data": b64,
+                        "format": "wav",
+                    }},
+                ],
+            },
+        ]
+
+        body = {
+            "model": self._model,
+            "messages": messages,
+            "temperature": 0.2,
+        }
+        return self._post(body)
+
+    def transcribe_words(self, audio: np.ndarray,
+                         use_prompt: bool = False) -> tuple:
+        """Cloud transcription has no word timestamps; return flat timings."""
+        Logger.debug("OpenRouter transcribe_words: no word timestamps available")
+        text = self.transcribe(audio)
+        return _text_to_words(text)
+
+    def _post(self, body: dict) -> str:
+        api_key = self._api_key()
+        url = self.cfg.openrouter_base_url.rstrip("/") + "/chat/completions"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": "https://github.com/n0ll0/local-dictation",
+                "X-Title": "Local Dictation",
+            },
+            method="POST",
+        )
+        Logger.debug(f"OpenRouter POST {url} model={self._model!r}")
+        t0 = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:  # noqa: BLE001
+            detail = exc.read().decode("utf-8", errors="replace")
+            Logger.error(f"OpenRouter API error {exc.code}: {detail}")
+            raise RuntimeError(
+                f"OpenRouter API error {exc.code}: {detail}") from exc
+        except Exception as exc:  # noqa: BLE001
+            Logger.error(f"OpenRouter request failed: {exc}")
+            raise RuntimeError(f"OpenRouter request failed: {exc}") from exc
+
+        elapsed = time.monotonic() - t0
+        try:
+            choices = payload["choices"]
+            message = choices[0]["message"]
+            content = message.get("content") or ""
+            text = str(content).strip()
+            Logger.debug(f"OpenRouter response in {elapsed:.1f}s: {text!r}")
+            return text
+        except (KeyError, IndexError, TypeError) as exc:  # noqa: BLE001
+            Logger.error(f"unexpected OpenRouter response shape: {payload!r}")
+            raise RuntimeError(
+                f"unexpected OpenRouter response shape: {payload!r}") from exc
+
+
+def fetch_openrouter_models(cfg: Config) -> list[tuple[str, str]]:
+    """Fetch the OpenRouter model catalog and return audio-input models.
+
+    Returns a list of (label, spec) tuples where spec is prefixed with
+    "openrouter:". Filters to models whose input_modalities include "audio"
+    and whose output_modalities include "text" (so they can return a
+    transcript), optionally only free models, capped at openrouter_max_models.
+    Returns an empty list on any network or parse failure (the app keeps
+    working with whatever static specs are in config.json).
+    """
+    if not cfg.openrouter_fetch_models:
+        return []
+    url = cfg.openrouter_base_url.rstrip("/") + "/models?output_modalities=all"
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "HTTP-Referer": "https://github.com/n0ll0/local-dictation",
+                "X-Title": "Local Dictation",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        log(f"could not fetch OpenRouter models: {exc}")
+        return []
+
+    models = payload.get("data", [])
+    results: list[tuple[str, str]] = []
+    for m in models:
+        arch = m.get("architecture") or {}
+        input_mods = arch.get("input_modalities") or []
+        output_mods = arch.get("output_modalities") or []
+        if "audio" not in input_mods or "text" not in output_mods:
+            continue
+        pricing = m.get("pricing") or {}
+        prompt_price = str(pricing.get("prompt", ""))
+        is_free = prompt_price == "0"
+        if cfg.openrouter_free_only and not is_free:
+            continue
+        model_id = m.get("id")
+        if not model_id:
+            continue
+        spec = "openrouter:" + model_id
+        tag = "free" if is_free else f"${prompt_price}/1M"
+        label = f"(cloud) {model_id}  [{tag}]"
+        results.append((label, spec))
+        if len(results) >= cfg.openrouter_max_models:
+            break
+    return results
+
+
+def make_transcriber(cfg: Config):
+    """Pick the backend from the model spec: "openrouter:..." routes to the
+    cloud API, a `.bin`/`.gguf` spec is whisper.cpp, anything else is the
+    faster-whisper CTranslate2 tree."""
+    if cfg.model.startswith("openrouter:"):
+        return OpenRouterTranscriber(cfg)
+    if is_whispercpp_model(cfg.model):
+        return WhisperCppTranscriber(cfg)
+    return FasterWhisperTranscriber(cfg)
+
+
+class Transcriber:
+    """Lazily-loaded model, whichever backend the model spec selects.
+
+    One class so the hotkey path, the preview worker and the self-test do not
+    have to know whether a transcription runs on faster-whisper or whisper.cpp.
+    """
+
+    def __init__(self, cfg: Config,
+                 on_ready: Callable[[bool], None] | None = None) -> None:
+        self.cfg = cfg
+        self._backend = None
+        self._ready = threading.Event()
+        self._lock = threading.Lock()
+        self._worker_lock = threading.Lock()
+        self._on_ready = on_ready
+        self._generation = 0
+        self._loading = False
+        self.load()
+
+    def _load_worker(self, generation: int, cfg: Config) -> None:
+        # Never load two large model copies simultaneously. If an unload or
+        # model switch invalidates an in-flight load, the next request waits
+        # here until that stale instance is discarded.
+        with self._worker_lock:
+            with self._lock:
+                if generation != self._generation or not self._loading:
+                    return
+            self._load_serial(generation, cfg)
+
+    def _load_serial(self, generation: int, cfg: Config) -> None:
+        backend = None
+        loaded = False
+        try:
+            backend = make_transcriber(cfg)
+            if not backend.wait_ready(600):
+                log("MODEL LOAD FAILED: timed out")
+            elif not backend.ready:
+                # The backend already logged the specific failure; a bare
+                # "timed out" here would send the reader after the wrong cause.
+                pass
+            else:
+                loaded = True
+        except Exception as exc:  # noqa: BLE001
+            log(f"MODEL LOAD FAILED: {exc}")
+        finally:
+            with self._lock:
+                current = generation == self._generation
+                if current:
+                    self._backend = backend if loaded else None
+                    self._loading = False
+                    self._ready.set()
+            if not current and backend is not None:
+                # A load that finished after Unload/Switch was requested is
+                # stale; free it rather than letting it replace the new state.
+                try:
+                    backend.unload()
+                except Exception:  # noqa: BLE001
+                    pass
+            elif current and self._on_ready is not None:
+                try:
+                    self._on_ready(loaded)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def load(self) -> None:
+        """(Re)load the model in a background thread; duplicate requests coalesce."""
+        with self._lock:
+            if self._backend is not None and self._backend.ready:
+                return  # already loaded
+            if self._loading:
+                return
+            self._loading = True
+            self._ready.clear()
+            generation = self._generation
+            cfg = copy.copy(self.cfg)
+        threading.Thread(target=self._load_worker, args=(generation, cfg),
+                         daemon=True, name="whisper-load").start()
+
+    def unload(self) -> None:
+        """Drop the loaded model to free RAM. Safe to call from any thread."""
+        with self._lock:
+            self._generation += 1
+            backend, self._backend = self._backend, None
+            self._loading = False
+            self._ready.clear()
+        if backend is not None:
+            backend.unload()
+        log("model unloaded")
+        if self._on_ready is not None:
+            try:
+                self._on_ready(False)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def switch_model(self, spec: str) -> None:
+        """Switch to a different model spec: unload, update config, reload."""
+        with self._lock:
+            self.cfg.model = spec
+            self._generation += 1
+            backend, self._backend = self._backend, None
+            self._loading = False
+            self._ready.clear()
+        if backend is not None:
+            backend.unload()
+        log(f"switching model to {spec!r}")
+        if self._on_ready is not None:
+            try:
+                self._on_ready(False)
+            except Exception:  # noqa: BLE001
+                pass
+        self.load()
+
+    def wait_ready(self, timeout: float = 300) -> bool:
+        return self._ready.wait(timeout)
+
+    @property
+    def ready(self) -> bool:
+        with self._lock:
+            return self._backend is not None and self._backend.ready
+
+    @property
+    def loaded(self) -> bool:
+        """True if a model is currently loaded and ready."""
+        return self.ready
+
+    def transcribe(self, audio: np.ndarray) -> str:
+        if not self.ready:
+            self.load()
+            self.wait_ready(300)
+        with self._lock:
+            backend = self._backend
+        if backend is None or not backend.ready:
+            raise RuntimeError("whisper model failed to load")
+        return backend.transcribe(audio)
+
+    def transcribe_words(self, audio: np.ndarray,
+                         use_prompt: bool = False) -> tuple:
+        if not self.ready:
+            self.load()
+            self.wait_ready(300)
+        with self._lock:
+            backend = self._backend
+        if backend is None or not backend.ready:
+            raise RuntimeError("whisper model failed to load")
+        return backend.transcribe_words(audio, use_prompt=use_prompt)
+
+
 # --------------------------------------------------------------------------
 # Orchestration
 # --------------------------------------------------------------------------
@@ -784,9 +1506,10 @@ class Dictation:
     ``tap_ms``.
     """
 
-    def __init__(self, cfg: Config, feedback=None) -> None:
+    def __init__(self, cfg: Config, feedback=None,
+                 on_ready: Callable[[bool], None] | None = None) -> None:
         self.cfg = cfg
-        self.transcriber = Transcriber(cfg)
+        self.transcriber = Transcriber(cfg, on_ready=on_ready)
         self.recorder: Recorder | None = None
         self.recording = False
         self.cancelled = False
@@ -885,6 +1608,7 @@ class Dictation:
         self._max_timer.start()
         log(f"recording (max {self.cfg.max_seconds}s, "
             f"{self.cfg.cancel_hotkey} cancels)")
+        log(f"microphone: {self._input_name()}")
 
     def _force_stop(self) -> None:
         with self._lock:
@@ -930,7 +1654,10 @@ class Dictation:
             self.feedback.dictation_discarded("no audio captured")
             return
         if self.recorder_peak(audio) < SILENCE_FLOOR:
-            log("captured only silence, nothing typed")
+            peak = self.recorder_peak(audio)
+            db = 20 * (math.log10(peak) if peak > 0 else -6.0)
+            log(f"captured only silence (peak {peak:.5f} = {db:.0f} dBFS, "
+                f"needs > {SILENCE_FLOOR}); nothing typed")
             self.feedback.dictation_discarded("only silence")
             return
         try:
@@ -954,14 +1681,102 @@ class Dictation:
     def recorder_peak(audio: np.ndarray) -> float:
         return float(np.abs(audio).max()) if audio.size else 0.0
 
+    def _input_name(self) -> str:
+        """Which microphone is actually open - the usual cause of silence."""
+        try:
+            info = sd.query_devices(self.cfg.input_device, "input")
+            return f"{info['name']} (index {info['index']})"
+        except Exception as exc:  # noqa: BLE001
+            return f"unknown ({exc})"
+
+    def unload_model(self) -> None:
+        """Unload the model to free RAM. Called from the tray menu."""
+        if self.recording or self.mode != "idle":
+            log("cannot unload model while a recording is active")
+            return
+        if self.cfg.model.startswith("openrouter:"):
+            log("cloud model has nothing to unload locally")
+            return
+        log("unloading model from tray menu")
+        self.transcriber.unload()
+
+    def load_model(self) -> None:
+        """Load the model. Called from the tray menu."""
+        if self.cfg.model.startswith("openrouter:"):
+            log("cloud model needs no local load")
+            return
+        log("loading model from tray menu")
+        self.transcriber.load()
+
+    def switch_model(self, spec: str) -> None:
+        """Switch to a different model spec. Called from the tray menu."""
+        if self.recording or self.mode != "idle":
+            log("cannot switch model while a recording is active")
+            return
+        log(f"switching model to {spec!r} from tray menu")
+        try:
+            self.cfg.save_model(spec)
+        except Exception as exc:  # noqa: BLE001
+            log(f"could not save selected model in config.json: {exc}")
+        self.transcriber.switch_model(spec)
+        tray = getattr(self.feedback, "tray", None)
+        if tray is not None:
+            tray.set_current_model(spec)
+
+
 
 def run(cfg: Config) -> int:
-    feedback = NullFeedback()
+    # Build the switch-model menu list from config (preserves order).
+    model_specs = [(label, spec) for label, spec in cfg.model_specs.items()]
+    # Fetch audio-input models from OpenRouter and append them as cloud
+    # options, so the user doesn't have to guess which models accept audio.
+    fetched = fetch_openrouter_models(cfg)
+    if fetched:
+        Logger.debug(f"fetched {len(fetched)} OpenRouter audio models: "
+                     f"{[s for _, s in fetched]}")
+        model_specs.extend(fetched)
+    if cfg.model not in {spec for _, spec in model_specs}:
+        model_specs.insert(0, (f"Current ({cfg.model})", cfg.model))
+    app_ref: dict[str, Dictation | None] = {"app": None}
+
+    def unload_from_tray() -> None:
+        _tray_unload(app_ref["app"])
+
+    def load_from_tray() -> None:
+        _tray_load(app_ref["app"])
+
+    def switch_from_tray(spec: str) -> None:
+        _tray_switch(app_ref["app"], spec)
+
+    # The tray icon belongs to the host, not to the overlay: it is the app's
+    # presence in the system tray, and it has to survive the overlay failing
+    # (some machines have no per-pixel alpha) or being switched off.
+    tray = TrayIcon(
+        log,
+        _hard_exit,
+        on_unload=unload_from_tray,
+        on_load=load_from_tray,
+        on_switch_model=switch_from_tray,
+        model_specs=model_specs,
+        current_model=cfg.model,
+    )
+    tray.open()
+    Logger.info("tray icon opened")
+    feedback = NullFeedback(tray)
     if cfg.overlay:
-        feedback = Feedback(cfg.overlay_config(), log)
-        if not feedback.open():
-            feedback = NullFeedback()
-    app = Dictation(cfg, feedback=feedback)
+        overlay_feedback = Feedback(cfg.overlay_config(), log, tray)
+        if overlay_feedback.open():
+            feedback = overlay_feedback
+            Logger.info("overlay opened")
+        else:
+            overlay_feedback.close()
+            Logger.warn("overlay unavailable, continuing headless")
+    app = Dictation(
+        cfg, feedback=feedback,
+        on_ready=lambda loaded: tray.set_model_loaded(loaded),
+    )
+    app_ref["app"] = app
+    tray.set_current_model(cfg.model)
     listener = HotkeyListener(
         {
             1: (cfg.hotkey, app.toggle, 0),
@@ -970,25 +1785,59 @@ def run(cfg: Config) -> int:
         on_modifier_up=app.on_modifier_up,
     )
     listener.start()
+    Logger.info("hotkey listener started")
     try:
         listener.wait_ready()
     except RuntimeError as exc:
-        log(str(exc))
+        Logger.error(str(exc))
         feedback.close()
+        tray.close()
         return 2
 
-    log(f"hold  {cfg.hotkey}  -> record while held, types on release")
-    log(f"tap   {cfg.hotkey}  -> record until you press it again")
-    log(f"press {cfg.cancel_hotkey} -> discard")
-    log("model loads in the background; first hotkey press may take a moment")
+    Logger.info(f"hold  {cfg.hotkey}  -> record while held, types on release")
+    Logger.info(f"tap   {cfg.hotkey}  -> record until you press it again")
+    Logger.info(f"press {cfg.cancel_hotkey} -> discard")
+    Logger.info("model loads in the background; first hotkey press may take a moment")
     try:
         feedback.serve()          # Tk main loop, or a sleep loop if headless
     except KeyboardInterrupt:
-        log("stopping")
+        Logger.info("stopping")
     finally:
         listener.stop()
         feedback.close()
+        tray.close()
+        Logger.close()
     return 0
+
+
+def _tray_unload(app: Dictation | None) -> None:
+    if app is None:
+        log("tray action ignored: dictation is still starting")
+        return
+    app.unload_model()
+
+
+def _tray_load(app: Dictation | None) -> None:
+    if app is None:
+        log("tray action ignored: dictation is still starting")
+        return
+    app.load_model()
+    # The tray will flip to loaded once the background load finishes and
+    # on_ready fires.
+
+
+def _tray_switch(app: Dictation | None, spec: str) -> None:
+    if app is None:
+        log("tray action ignored: dictation is still starting")
+        return
+    app.switch_model(spec)
+
+
+def _hard_exit() -> None:
+    """Tray "Exit" - kill the whole process from the tray thread."""
+    log("tray exit requested")
+    os._exit(0)
+
 
 
 # --------------------------------------------------------------------------
@@ -1093,7 +1942,7 @@ def modetest(cfg: Config) -> int:
             return np.full(SAMPLE_RATE, 0.5, dtype=np.float32)
 
     class FakeTranscriber:
-        def __init__(self, _cfg) -> None:
+        def __init__(self, _cfg, on_ready=None) -> None:
             pass
 
         def transcribe(self, _audio) -> str:
@@ -1314,7 +2163,18 @@ def main() -> int:
     parser.add_argument("--model", help="override whisper model size")
     parser.add_argument("--language", help="auto, or a code like 'et'/'en'")
     parser.add_argument("--device", help="whisper device: cpu or cuda")
+    parser.add_argument("--verbose", action="store_true",
+                        help="emit DEBUG-level log lines")
+    parser.add_argument("--version", action="store_true",
+                        help="print version and exit")
     args = parser.parse_args()
+
+    if args.version:
+        print(f"local-dictation v{__version__}")
+        return 0
+
+    if args.verbose:
+        set_log_level("DEBUG")
 
     cfg = Config.load(args.config)
     if args.model:
@@ -1324,12 +2184,28 @@ def main() -> int:
     if args.device:
         cfg.device = args.device
 
+    # Log version and environment at startup so support issues are traceable.
+    Logger.info(f"local-dictation v{__version__} starting")
+    Logger.debug(f"config path: {args.config}")
+    Logger.debug(f"python: {sys.version}")
+    Logger.debug(f"platform: {sys.platform}")
+    Logger.debug(f"app dir: {APP_DIR}")
+    Logger.debug(f"log file: {LOG_PATH}")
+    Logger.debug(f"model: {cfg.model}")
+    Logger.debug(f"backend: {'openrouter' if cfg.model.startswith('openrouter:') else 'local'}")
+    Logger.debug(f"language: {cfg.language}")
+    Logger.debug(f"device: {cfg.device}")
+    Logger.debug(f"max_seconds: {cfg.max_seconds}")
+    Logger.debug(f"tap_ms: {cfg.tap_ms}")
+    Logger.debug(f"overlay: {cfg.overlay}")
+    Logger.debug(f"input_device: {cfg.input_device}")
+
     # Fail before loading a 460 MB model over a typo in the config.
     try:
         parse_hotkey(cfg.hotkey)
         parse_hotkey(cfg.cancel_hotkey)
     except ValueError as exc:
-        log(str(exc))
+        Logger.error(str(exc))
         return 2
 
     if args.injecttest:

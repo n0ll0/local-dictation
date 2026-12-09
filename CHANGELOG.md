@@ -1,3 +1,32 @@
+# v0.2.0 — whisper.cpp backend, q4 GGML default, tray icon
+
+The app now runs the same Estonian fine-tune through whisper.cpp as well as
+Faster-Whisper, and defaults to the q4_0 GGML quantization of it. The full
+large-v3-turbo accuracy fits in ~470 MB instead of the ~1.7 GB the float model
+needs.
+
+- **Two backends, one config key.** A `.bin`/`.gguf` model spec loads through
+  [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (via
+  [pywhispercpp](https://pypi.org/project/pywhispercpp/)); a `:ct2` spec, a bare
+  size or a local CTranslate2 folder still loads through Faster-Whisper.
+- **q4_0 default.** `Aivo/whisper-large-v3-turbo-et-verbatim-2604-ggml`:
+  the q4 quantization keeps the fine-tune's accuracy and runs on plain CPU.
+- **System-tray icon.** The app now shows an icon in the notification area
+  while it runs, so it is visible when idle between recordings; right-click it
+  to exit. The icon is the app's own blob — rendered by the same `blob_rgba`
+  the on-screen overlay uses, pre-rendered into `.ico` files by
+  `design/make_icon.py` — and it changes with the app's state (idle purple,
+  brighter purple while listening, amber while transcribing). No new packages:
+  it is plain `ctypes` over `Shell_NotifyIcon`.
+- **Silero VAD on the whisper.cpp path.** The fine-tune hallucinates on
+  silence without one; a ~0.9 MB VAD model is downloaded on first use and
+  configured by `vad_model`.
+- The live preview spreads each whisper.cpp segment across its words, because
+  the bindings expose segment timestamps rather than word timestamps.
+- A silent recording now says *why*: the log reports the microphone in use and
+  the peak level in dBFS against the threshold, instead of a bare "only
+  silence".
+
 # v0.1.1 — double-click install
 
 For people who do not use terminals, the install is now the same process

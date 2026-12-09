@@ -7,8 +7,9 @@ __pycache__/
 venv/
 uv-cache/
 
-# Model cache (~460 MB, downloaded on first run)
+# Model cache (~470 MB, downloaded on first run)
 huggingface/
+*.bin
 
 # Local configuration and logs
 config.json

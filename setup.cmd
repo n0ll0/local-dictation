@@ -28,7 +28,7 @@ if not defined PY (
 echo Found Python (%PY%).
 
 if exist "%APP_DIR%.venv\Scripts\python.exe" (
-    "%APP_DIR%.venv\Scripts\python.exe" -c "import faster_whisper, sounddevice, numpy; import sys; sys.exit(0)" >nul 2>nul
+    "%APP_DIR%.venv\Scripts\python.exe" -c "import faster_whisper, pywhispercpp, sounddevice, numpy; import sys; sys.exit(0)" >nul 2>nul
     if not errorlevel 1 goto already_set_up
     set "VENV_MISSING="
     if not exist "%APP_DIR%.venv\Scripts\pip.exe" goto skip_venv
