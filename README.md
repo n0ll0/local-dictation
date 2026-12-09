@@ -15,18 +15,20 @@ of your screen tells you what the transcription is doing.
 - **Push-to-talk and toggle on one key.** Hold `Ctrl+Alt+T` to dictate short
   snippets; tap it to toggle continuous dictation for longer passages. The tap
   threshold (350 ms) is configurable. `Ctrl+Alt+X` cancels a recording.
-- **0\.3 GB model, 2× realtime on CPU.** Defaults to
-  [TalTechNLP/whisper-large-v3-turbo-et-verbatim](https://huggingface.co/TalTechNLP/whisper-large-v3-turbo-et-verbatim),
-  a fine-tune of OpenAI's Whisper large-v3-turbo on ~1400 h of Estonian, run
-  through [Faster-Whisper](https://github.com/SYSTRAN/faster-whisper) in
-  int8 on plain CPU.
+- **0\.5 GB model, 2× realtime on CPU.** Defaults to the **q4_0 GGML**
+  quantization of
+  [Aivo/whisper-large-v3-turbo-et-verbatim-2604-ggml](https://huggingface.co/Aivo/whisper-large-v3-turbo-et-verbatim-2604-ggml)
+  — a fine-tune of OpenAI's Whisper large-v3-turbo on ~1400 h of Estonian —
+  run through [whisper.cpp](https://github.com/ggml-org/whisper.cpp) on plain
+  CPU. The q4 quantization keeps the full large-v3-turbo accuracy at ~470 MB.
 - **Any text field.** Works system-wide: terminals, editors, browsers, chat
   apps. Wherever a caret is.
 - **Unobtrusive overlay.** A circle that swells with your voice while
   recording, spins while transcribing, settles when delivered. It never takes
   focus, sits outside the taskbar and Alt+Tab, and clicks pass through it.
 - **Model-agnostic.** One `config.json` entry is enough to switch to any
-  other Faster-Whisper model (including multilingual base models).
+  other model, on either engine (whisper.cpp GGML/GGUF or a
+  Faster-Whisper/CTranslate2 tree, including multilingual base models).
 
 ## Quick start
 
@@ -36,7 +38,7 @@ If the command line is not your thing, follow
 and `add-to-startup.vbs` optionally hooks it to logon.
 
 For everyone else: requirements are **Windows 10/11**, **Python 3.10 to
-3.12**, a microphone. The default model download is **~460 MB**.
+3.12**, a microphone. The default model download is **~470 MB**.
 
 ```bat
 git clone https://github.com/<you>/local-dictation.git
@@ -71,7 +73,7 @@ launcher) into
 | | |
 |---|---|
 | `start.cmd` | visible console |
-| `background.cmd` | hidden, logs to `dictate.log` |
+| `background.cmd` | hidden, logs to `dictate.log`, shows a tray icon so you can tell it's running (right-click the icon to exit) |
 | `design\demo_overlay.py listening` | shows the overlay without dictating |
 
 Then anywhere in Windows:
@@ -90,18 +92,34 @@ hotkey, says so in the log, and exits.
 
 ## Which model, and why
 
-Default is
-**TalTechNLP/whisper-large-v3-turbo-et-verbatim**, a Whisper fine-tune
-from [Tallinn University of Technology](https://taltech.ee/en/et/)
-(TalTechNLP, ~1400 h of Estonian), used in their own Estonian ASR work.
+Default is the **q4_0 GGML** quantization of
+**Aivo/whisper-large-v3-turbo-et-verbatim-2604-ggml**, itself a quantization
+of the
+[TalTechNLP/whisper-large-v3-turbo-et-verbatim](https://huggingface.co/TalTechNLP/whisper-large-v3-turbo-et-verbatim)
+fine-tune from [Tallinn University of Technology](https://taltech.ee/en/et/)
+(~1400 h of Estonian), used in their own Estonian ASR work.
+
+The app runs two backends and picks one from the model spec:
+
+- a `.bin`/`.gguf` spec (the default) loads through **whisper.cpp**
+  ([pywhispercpp](https://pypi.org/project/pywhispercpp/));
+- anything else (a `:ct2` spec, `base`, `small`, a local CTranslate2 folder)
+  loads through **Faster-Whisper** as before.
+
+So the CTranslate2 front end stays one config entry away if you prefer it:
+
+```json
+{ "model": "TalTechNLP/whisper-large-v3-turbo-et-verbatim:ct2" }
+```
+
 Measured word error rate on 60 s of Estonian broadcast speech on this
-machine (int8, CPU):
+machine (Faster-Whisper, int8, CPU):
 
 | model | Estonian WER | 60 s audio | speed |
 |---|---|---|---|
 | `base` (OpenAI) | 77.8% | 3.8 s | 15.7× realtime |
 | `small` (OpenAI) | 67.5% | 10.8 s | 5.5× realtime |
-| **TalTech turbo-et** (default) | **24.6%** | 28.9 s | 2.1× realtime |
+| **TalTech turbo-et** | **24.6%** | 28.9 s | 2.1× realtime |
 
 Vanilla Whisper is not usable for Estonian. `base` got roughly **five words
 in six wrong**. The fine-tune is a ~3× error reduction against `small`, while
@@ -116,6 +134,10 @@ If you mostly dictate another language, any faster-whisper model id works the
 same way (check the [HF model list](https://huggingface.co/models?search=whisper)
 for fine-tunes of your language. Most languages have a stronger community
 model than vanilla Whisper).
+
+The whisper.cpp path also needs a small Silero VAD model (~0.9 MB), configured
+by `vad_model` below. The fine-tune hallucinates on silence without one, so it
+is on by default.
 
 To reproduce the table:
 
@@ -132,18 +154,32 @@ the built-in default.
 {
   "hotkey": "ctrl+alt+t",
   "cancel_hotkey": "ctrl+alt+x",
-  "model": "TalTechNLP/whisper-large-v3-turbo-et-verbatim:ct2",
-  "language": "et",
+  "model": "ggml-model-q4_0.bin",
+  "vad_model": "ggml-org/silero-v5.1.2:ggml-silero-v5.1.2.bin",
+  "language": "auto",
   "tap_ms": 350,
   "max_seconds": 120,
   "input_device": null,
   "overlay": true,
   "overlay_position": "screen-bottom",
   "diameter": 300,
-  "overlay_preview": false
+  "overlay_preview": false,
+  "openrouter_api_key_file": "D:\\OPENROUTER - Laptop key.txt",
+  "openrouter_prompt": "You are a transcription assistant. ...",
+  "openrouter_base_url": "https://openrouter.ai/api/v1",
+  "openrouter_fetch_models": true,
+  "openrouter_free_only": true,
+  "openrouter_max_models": 12
 }
 ```
 
+- `model` picks the weights *and* the backend. A `.bin`/`.gguf` spec is
+  whisper.cpp; a `:ct2` spec, a bare size (`base`, `small`) or a local
+  CTranslate2 folder is Faster-Whisper. A spec of the form
+  `org/name:file.bin` downloads on first use.
+- `vad_model` is the Silero VAD file for the whisper.cpp path, in the same
+  `org/name:file.bin` form. Set it to `""` to transcribe without VAD (the
+  fine-tune will hallucinate on silence and noise).
 - `language` is `"auto"` by default, which detects each utterance. Pin it
   to `"et"` or `"en"` when you mostly dictate one language. Pinning skips
   Whisper's language-detection pass, roughly 2× faster.
@@ -156,6 +192,60 @@ the built-in default.
 - `input_device` set to null uses the system default. If dictation picks the
   wrong microphone (a stereo-mix device shows up as the default on some
   machines), set it to an exact device name from `--selftest`.
+
+### Cloud models (OpenRouter)
+
+Cloud models appear as extra entries in the tray menu's "Switch model"
+submenu, tagged `(cloud)`. Selecting one sends the recorded audio to OpenRouter
+instead of transcribing locally — audio leaves the machine in that mode.
+
+On startup the app fetches `GET /api/v1/models` from OpenRouter and appends
+audio-input models to the menu, so you don't have to guess which models accept
+audio. The fetch is filtered to models that take audio input **and** return
+text output, and by default only free models (`pricing.prompt == "0"`), capped
+at 12 entries. Each menu label shows `[free]`:
+
+```
+(cloud) meta/muse-ember-1.1:free  [free]
+(cloud) nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free  [free]
+```
+
+Control the fetch in `config.json`:
+
+```json
+{
+  "openrouter_fetch_models": true,
+  "openrouter_free_only": true,
+  "openrouter_max_models": 12
+}
+```
+
+Set `"openrouter_free_only": false` to also show paid models (each labeled with
+its per-1M-token price).
+
+You can also add your own cloud entries statically under `model_specs` — any
+spec prefixed with `openrouter:` is treated as a cloud model:
+
+```json
+{
+  "model_specs": {
+    "q4 GGML": "ggml-model-q4_0.bin",
+    "(cloud) openrouter/free": "openrouter:openai/gpt-4o-audio-preview:free"
+  }
+}
+```
+
+Cloud transcription needs an API key. Put it on the first line of
+`D:\OPENROUTER - Laptop key.txt` (or point `openrouter_api_key_file` at your
+own file in config.json). The `openrouter_prompt` setting is the system prompt
+sent with every cloud transcription, so you can ask the model to format the
+transcript however you like (paragraphs, capitalisation, punctuation, etc.).
+
+**Unload/Load model:** For cloud models there is no local model to unload —
+the tray menu hides "Unload model"/"Load model" when a cloud model is active,
+and shows "Cloud model" as the status instead.
+
+Switching to a cloud model while a recording is active is ignored.
 
 Command-line overrides: `--model`, `--language`, `--device`, `--config`.
 
@@ -190,8 +280,10 @@ so you can see the visual language without a microphone.
 - **Language mixing.** Whisper code-switches mid-sentence poorly. For long
   single-language passages pin `language` instead of using `auto`.
 - **The preview is approximate.** It re-transcribes a bounded tail of the
-  recording on a timer, because faster-whisper has no streaming API. The
-  final pass replaces it and is the only thing that gets pasted.
+  recording on a timer, because neither backend has a streaming API. The
+  final pass replaces it and is the only thing that gets pasted. The
+  whisper.cpp bindings expose segment timestamps, not word timestamps, so the
+  preview spreads each segment across its words.
 
 ## Project layout
 
@@ -208,10 +300,16 @@ on any drive.
 
 ## Credits
 
-- [TalTechNLP/whisper-large-v3-turbo-et-verbatim](https://huggingface.co/TalTechNLP/whisper-large-v3-turbo-et-verbatim)
-  is the Estonian Whisper fine-tune, by the TalTech NLP group.
+- [Aivo/whisper-large-v3-turbo-et-verbatim-2604-ggml](https://huggingface.co/Aivo/whisper-large-v3-turbo-et-verbatim-2604-ggml)
+  is the q4_0 GGML quantization used by default; the fine-tune it quantizes is
+  [TalTechNLP/whisper-large-v3-turbo-et-verbatim](https://huggingface.co/TalTechNLP/whisper-large-v3-turbo-et-verbatim),
+  by the TalTech NLP group.
+- [whisper.cpp](https://github.com/ggml-org/whisper.cpp) /
+  [pywhispercpp](https://pypi.org/project/pywhispercpp/) is the default
+  inference engine.
 - [Faster-Whisper](https://github.com/SYSTRAN/faster-whisper) /
-  [CTranslate2](https://github.com/OpenNMT/CTranslate2) is the inference engine.
+  [CTranslate2](https://github.com/OpenNMT/CTranslate2) is the alternative
+  engine for `:ct2` specs.
 - [OpenAI Whisper](https://github.com/openai/whisper) is the base.
 - [sounddevice](https://python-sounddevice.readthedocs.io/) is audio capture.
 

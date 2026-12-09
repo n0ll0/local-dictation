@@ -48,6 +48,9 @@ Position = Literal["screen-bottom", "caret"]
 HOOK_GIL_BUDGET_S = 1.0
 FRAME_BUDGET_S = 1 / 60
 
+# The tray icons live beside the app, next to dictate.py.
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
 
 # ======================================================================
 # domain types - no numpy, no tkinter, no ctypes, no whisper
@@ -1274,6 +1277,442 @@ class Overlay:
         self._root.mainloop()
 
 
+class NOTIFYICONDATA(ctypes.Structure):
+    """NOTIFYICONDATAW, large enough for Shell_NotifyIcon NIM_ADD on Win7+."""
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uTimeout", wintypes.DWORD),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+    ]
+
+
+class TrayIcon:
+    """System-tray icon so the app is visible while idle.
+
+    Runs a raw Win32 message pump in a background thread: adds itself to the
+    notification area via Shell_NotifyIcon, shows a right-click menu with an
+    Exit option, and never touches Tk (so it can't steal focus or the paste
+    target). No new packages - pure ctypes over user32/shell32.
+
+    The icon itself is the app's own blob, drawn by the same `blob_rgba` the
+    overlay uses and pre-rendered into .ico files by design/make_icon.py. The
+    icon changes with the app's state, so the tray says what the app is doing
+    even when the overlay is not on screen.
+    """
+
+    _MENU_EXIT = 100
+    _MENU_UNLOAD = 101
+    _MENU_LOAD = 102
+    _MENU_SWITCH_MODEL_BASE = 200  # submenu items get ids 200, 201, ...
+    _WM_TRAY = 0x8001  # WM_APP + 1, carried in lParam as the mouse message
+
+    MF_STRING = 0x0000
+    MF_GRAYED = 0x0001
+    MF_SEPARATOR = 0x0008
+    MF_POPUP = 0x0010
+    TPM_RIGHTBUTTON = 0x0002
+    TPM_LEFTALIGN = 0x0000
+    TPM_RETURNCMD = 0x0100
+
+    # Shell_NotifyIcon flags
+    NIM_ADD, NIM_MODIFY, NIM_DELETE = 0x00000000, 0x00000001, 0x00000002
+    NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x00000001, 0x00000002, 0x00000004
+
+    # state -> (icon file stem, tooltip). Two axes: loaded vs unloaded, and
+    # idle vs listening vs thinking. Only the combinations that make sense
+    # exist: an unloaded model can't listen or think.
+    STATES: dict[str, tuple[str, str]] = {
+        "loaded_idle":      ("appicon",
+                             "Local dictation - idle, waiting for Ctrl+Alt+T"),
+        "loaded_listening": ("appicon-listening", "Local dictation - listening"),
+        "loaded_thinking":  ("appicon-thinking",  "Local dictation - transcribing"),
+        "unloaded_idle":    ("appicon-unloaded",  "Local dictation - model unloaded"),
+        "unloaded_listening": (
+            "appicon-unloaded", "Local dictation - recording; model unloaded"),
+        "unloaded_thinking": (
+            "appicon-unloaded", "Local dictation - preparing model"),
+    }
+
+    def __init__(self, log: Callable[[str], None],
+                 on_exit: Callable[[], None],
+                 on_unload: Callable[[], None],
+                 on_load: Callable[[], None],
+                 on_switch_model: Callable[[str], None],
+                 model_specs: list[tuple[str, str]],
+                 current_model: str = "") -> None:
+        self._log = log
+        self._on_exit = on_exit
+        self._on_unload = on_unload
+        self._on_load = on_load
+        self._on_switch_model = on_switch_model
+        self._model_specs = model_specs
+        self._current_model = current_model
+        self._thread: threading.Thread | None = None
+        self._hwnd_ready = threading.Event()
+        self._hwnd: int = 0
+        self._quit = threading.Event()
+        # keep the callbacks alive for the thread's lifetime
+        self._wndproc_ref = None
+        self._hinst = None
+        self._icons: dict[str, int] = {}
+        self._state = "unloaded_idle"
+        self._state_lock = threading.Lock()
+
+    def set_current_model(self, model: str) -> None:
+        """Update the currently active model spec. Safe from any thread."""
+        self._current_model = model
+
+    def open(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True, name="tray")
+        self._thread.start()
+        self._hwnd_ready.wait(timeout=5)
+
+    def set_state(self, state: str) -> None:
+        """Show a different icon/tooltip. Safe from any thread."""
+        if state not in self.STATES:
+            self._log(f"unknown tray state {state!r}; showing unloaded idle")
+            state = "unloaded_idle"
+        with self._state_lock:
+            if state == self._state:
+                return
+            self._state = state
+        self._apply(state)
+
+    @property
+    def _is_cloud(self) -> bool:
+        """True if the current model is an OpenRouter cloud model."""
+        return self._current_model.startswith("openrouter:")
+
+    def set_model_loaded(self, loaded: bool) -> None:
+        """Switch between the loaded and unloaded icon families.
+
+        Cloud models have no local model to load/unload, so this is a no-op
+        for them - they stay in the "loaded" family (the API is always
+        available). Safe from any thread.
+        """
+        if self._is_cloud:
+            return
+        family = "loaded" if loaded else "unloaded"
+        phase = self._state.split("_", 1)[1] if "_" in self._state else "idle"
+        self.set_state(f"{family}_{phase}")
+
+    @property
+    def loaded(self) -> bool:
+        """True if the tray currently shows a loaded state."""
+        with self._state_lock:
+            return self._state.startswith("loaded")
+
+
+    # -- message pump thread ---------------------------------------------
+
+    def _run(self) -> None:
+        try:
+            self._run_impl()
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"tray icon failed: {exc}")
+            nid = getattr(self, "_nid", None)
+            shell32 = getattr(self, "_shell32", None)
+            if nid is not None and shell32 is not None:
+                try:
+                    shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(nid))
+                except Exception:
+                    pass
+        finally:
+            self._hwnd_ready.set()
+
+    def _run_impl(self) -> None:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        # 64-bit handles are pointers: without restype/argtypes ctypes assumes
+        # a 32-bit int return and silently truncates handles to garbage.
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+        user32.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+        ]
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE, ctypes.c_void_p, wintypes.UINT,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        user32.LoadImageW.restype = wintypes.HICON
+        shell32.Shell_NotifyIconW.argtypes = [
+            wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATA),
+        ]
+        shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+        user32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+            wintypes.UINT, wintypes.UINT,
+        ]
+        user32.GetMessageW.restype = wintypes.BOOL
+        user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.TranslateMessage.restype = wintypes.BOOL
+        user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.DispatchMessageW.restype = wintypes.LONG
+        user32.PostQuitMessage.argtypes = [ctypes.c_int]
+        user32.PostQuitMessage.restype = None
+        user32.PostMessageW.argtypes = [
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+        ]
+        user32.PostMessageW.restype = wintypes.BOOL
+        user32.DefWindowProcW.argtypes = [
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+        ]
+        user32.DefWindowProcW.restype = wintypes.LONG
+        user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        user32.GetCursorPos.restype = wintypes.BOOL
+        user32.CreatePopupMenu.argtypes = []
+        user32.CreatePopupMenu.restype = wintypes.HMENU
+        user32.AppendMenuW.argtypes = [
+            wintypes.HMENU, wintypes.UINT, ctypes.c_void_p, wintypes.LPCWSTR,
+        ]
+        user32.AppendMenuW.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.TrackPopupMenu.argtypes = [
+            wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, wintypes.HWND, ctypes.c_void_p,
+        ]
+        user32.TrackPopupMenu.restype = wintypes.UINT
+        user32.DestroyMenu.argtypes = [wintypes.HMENU]
+        user32.DestroyMenu.restype = wintypes.BOOL
+
+        WM_DESTROY = 0x0002
+        WM_QUIT = 0x0012
+        WM_RBUTTONUP = 0x0205
+        NIM_ADD, NIM_DELETE = self.NIM_ADD, self.NIM_DELETE
+        NIF_MESSAGE, NIF_ICON, NIF_TIP = (
+            self.NIF_MESSAGE, self.NIF_ICON, self.NIF_TIP)
+        TPM_RIGHTBUTTON, TPM_LEFTALIGN, TPM_RETURNCMD = 0x0002, 0x0000, 0x0100
+        MF_STRING, MF_SEPARATOR = 0x0000, 0x0008
+        HWND_MESSAGE = ctypes.c_void_p(-3).value
+
+        WNDPROC = ctypes.WINFUNCTYPE(
+            ctypes.c_longlong, wintypes.HWND, ctypes.c_uint,
+            wintypes.WPARAM, wintypes.LPARAM)
+
+        @WNDPROC
+        def wndproc(hwnd, msg, wparam, lparam):
+            if msg == WM_DESTROY:
+                user32.PostQuitMessage(0)
+                return 0
+            if msg == self._WM_TRAY:
+                if lparam == WM_RBUTTONUP:
+                    self._show_menu(user32)
+                return 0
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        self._wndproc_ref = wndproc  # pin: GC would unhook the callback
+
+        hinst = kernel32.GetModuleHandleW(None)
+        self._hinst = hinst
+
+        # A message-only window whose procedure we subclass - no class
+        # registration needed (RegisterClassExW is finicky here).
+        hwnd = user32.CreateWindowExW(
+            0, "STATIC", "LocalDictation", 0,
+            0, 0, 0, 0, HWND_MESSAGE, None, hinst, None)
+        if not hwnd:
+            self._log(
+                f"tray unavailable (CreateWindowExW failed, "
+                f"error {ctypes.get_last_error()}); continuing without it")
+            self._hwnd_ready.set()
+            return
+        GWLP_WNDPROC = -4
+        user32.SetWindowLongPtrW.argtypes = [
+            wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.SetWindowLongPtrW(
+            hwnd, GWLP_WNDPROC, ctypes.cast(wndproc, ctypes.c_void_p))
+
+        self._hwnd = int(hwnd)
+
+        # Load the app's own blob icons. If the .ico files are missing the
+        # tray falls back to the generic Windows app icon rather than failing.
+        self._icons = self._load_icons(user32)
+        state = self._state or "unloaded_idle"
+        stem, tip = self.STATES[state]
+        hicon = self._icons.get(stem, 0)
+        if not hicon:
+            hicon = user32.LoadImageW(
+                None, ctypes.c_void_p(32512), 1, 0, 0,
+                0x00000040 | 0x00008000)  # LR_DEFAULTSIZE | LR_SHARED
+
+        nid = NOTIFYICONDATA()
+        nid.cbSize = ctypes.sizeof(nid)
+        nid.hWnd = hwnd
+        nid.uID = 1
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = self._WM_TRAY
+        nid.hIcon = hicon
+        nid.szTip = tip
+
+        if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
+            self._log(
+                f"tray icon failed to register (error "
+                f"{ctypes.get_last_error()}); continuing without it")
+        self._nid = nid
+        self._shell32 = shell32
+        self._hwnd_ready.set()
+
+        msg = wintypes.MSG()
+        while not self._quit.is_set():
+            got = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if got == 0:  # WM_QUIT
+                break
+            if got < 0:
+                continue
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+        shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+        self._log("tray icon removed")
+
+    def _load_icons(self, user32) -> dict[str, int]:
+        """Load each state's .ico from beside the app.
+
+        The .ico files are generated by design/make_icon.py from the same
+        blob_rgba the overlay draws with, so the tray icon and the on-screen
+        blob are the same shape. A missing file is not fatal: the state falls
+        back to the generic Windows app icon.
+        """
+        LR_LOADFROMFILE = 0x0010
+        IMAGE_ICON = 1
+        icons: dict[str, int] = {}
+        for state, (stem, _tip) in self.STATES.items():
+            path = os.path.join(APP_DIR, stem + ".ico")
+            if not os.path.isfile(path):
+                continue
+            buf = ctypes.create_unicode_buffer(path)
+            hicon = user32.LoadImageW(
+                None, ctypes.cast(buf, ctypes.c_void_p),
+                IMAGE_ICON, 0, 0, LR_LOADFROMFILE)
+            if hicon:
+                icons[stem] = int(hicon)
+        if not icons:
+            self._log("tray icons not found - run design/make_icon.py")
+        else:
+            self._log(f"tray icons loaded: {', '.join(sorted(icons))}")
+        return icons
+
+    def _apply(self, state: str) -> None:
+        """Swap the tray icon/tooltip. Runs on the caller's thread."""
+        nid = getattr(self, "_nid", None)
+        if nid is None:
+            return
+        stem, tip = self.STATES.get(state, self.STATES["unloaded_idle"])
+        hicon = self._icons.get(stem, 0)
+        if hicon:
+            nid.hIcon = hicon
+        nid.szTip = tip
+        nid.uFlags = self.NIF_ICON | self.NIF_TIP
+        self._shell32.Shell_NotifyIconW(self.NIM_MODIFY, ctypes.byref(nid))
+
+    def _show_menu(self, user32) -> None:
+        """Right-click context menu.
+
+        Shows the model state (unloaded/loaded), lets the user unload or load
+        the model, switch to a different model spec, or exit the app.
+        """
+        pt = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+
+        menu = user32.CreatePopupMenu()
+
+        # Status line (disabled, just informational)
+        with self._state_lock:
+            state = self._state
+        if self._is_cloud:
+            status = "Cloud model"
+        else:
+            loaded = state.startswith("loaded")
+            status = "Loaded" if loaded else "Unloaded"
+        user32.AppendMenuW(
+            menu, self.MF_STRING | self.MF_GRAYED,
+            0, f"Model: {status}")
+
+        user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
+
+        # Unload / Load - skipped for cloud models (nothing local to unload)
+        if not self._is_cloud:
+            if loaded:
+                user32.AppendMenuW(menu, self.MF_STRING, self._MENU_UNLOAD,
+                                   "&Unload model   (save RAM)")
+            else:
+                user32.AppendMenuW(menu, self.MF_STRING, self._MENU_LOAD,
+                                   "&Load model")
+
+            user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
+
+        # Switch model submenu
+        switch_menu = user32.CreatePopupMenu()
+        for i, (label, _spec) in enumerate(self._model_specs):
+            user32.AppendMenuW(switch_menu, self.MF_STRING,
+                               self._MENU_SWITCH_MODEL_BASE + i, label)
+        user32.AppendMenuW(menu, self.MF_STRING | self.MF_POPUP,
+                           int(switch_menu), "&Switch model")
+
+        user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
+
+        # Exit
+        user32.AppendMenuW(menu, self.MF_STRING, self._MENU_EXIT, "E&xit")
+
+        user32.SetForegroundWindow(self._hwnd)
+        result = user32.TrackPopupMenu(
+            menu, self.TPM_RIGHTBUTTON | self.TPM_LEFTALIGN | self.TPM_RETURNCMD,
+            pt.x, pt.y, 0, self._hwnd, None)
+        user32.DestroyMenu(menu)
+        user32.DestroyMenu(switch_menu)
+
+        self._dispatch_menu_result(result)
+
+    def _dispatch_menu_result(self, result: int) -> None:
+        """Dispatch a selected command after the native popup has closed."""
+        if result == self._MENU_EXIT:
+            callback = self._on_exit
+        elif result == self._MENU_UNLOAD:
+            callback = self._on_unload
+        elif result == self._MENU_LOAD:
+            callback = self._on_load
+        elif self._MENU_SWITCH_MODEL_BASE <= result < (
+                self._MENU_SWITCH_MODEL_BASE + len(self._model_specs)):
+            idx = result - self._MENU_SWITCH_MODEL_BASE
+            spec = self._model_specs[idx][1]
+            callback = lambda: self._on_switch_model(spec)
+        else:
+            return
+
+        threading.Timer(0.15, callback).start()
+
+
+    def close(self) -> None:
+        self._quit.set()
+        if self._thread and self._thread.is_alive():
+            if self._hwnd:
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                user32.PostMessageW.argtypes = [
+                    wintypes.HWND, wintypes.UINT,
+                    wintypes.WPARAM, wintypes.LPARAM,
+                ]
+                user32.PostMessageW.restype = wintypes.BOOL
+                user32.PostMessageW(self._hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            self._thread.join(timeout=2)
+
+
 # ======================================================================
 # Feedback - the facade Dictation talks to
 # ======================================================================
@@ -1288,12 +1727,16 @@ class Feedback:
     Only then is the buffer the recorder returns final and complete.
     """
 
-    def __init__(self, cfg: OverlayConfig, log: Callable[[str], None]) -> None:
+    def __init__(self, cfg: OverlayConfig, log: Callable[[str], None],
+                 tray: "TrayIcon | None" = None) -> None:
         self.cfg = cfg
         self._log = log
         self.channel = OverlayChannel()
         self.preview = PreviewWorker(cfg, self.channel, log)
         self.overlay = Overlay(cfg, self.channel, log)
+        # The tray belongs to the host, not to the overlay: it says "this app
+        # is running", which has to survive the overlay failing.
+        self.tray = tray
         self._live = False
 
     def open(self) -> bool:
@@ -1317,6 +1760,10 @@ class Feedback:
 
     def dictation_started(self, recorder, transcriber) -> None:
         self.channel.attach_levels(recorder.levels)
+        tray = getattr(self, "tray", None)
+        if tray:
+            prefix = "loaded" if tray.loaded else "unloaded"
+            tray.set_state(f"{prefix}_listening")
         if self.cfg.overlay_preview:
             self.preview.open(recorder, transcriber)
         else:
@@ -1333,12 +1780,24 @@ class Feedback:
         if self.cfg.overlay_preview:
             self.preview.close(0.0)
         self.channel.publish_state("thinking")
+        tray = getattr(self, "tray", None)
+        if tray:
+            prefix = "loaded" if tray.loaded else "unloaded"
+            tray.set_state(f"{prefix}_thinking")
 
     def dictation_delivered(self, text: str) -> None:
         self.channel.close_session("delivered")
+        tray = getattr(self, "tray", None)
+        if tray:
+            prefix = "loaded" if tray.loaded else "unloaded"
+            tray.set_state(f"{prefix}_idle")
 
     def dictation_discarded(self, reason: str) -> None:
         self.channel.close_session("discarded", reason)
+        tray = getattr(self, "tray", None)
+        if tray:
+            prefix = "loaded" if tray.loaded else "unloaded"
+            tray.set_state(f"{prefix}_idle")
 
 
 def _text_to_words(text: str) -> tuple[WordTiming, ...]:
@@ -1352,16 +1811,43 @@ def _text_to_words(text: str) -> tuple[WordTiming, ...]:
 
 
 class NullFeedback:
-    """Every method is a no-op. Keeps headless runs and `modetest` unchanged."""
+    """Every method is a no-op. Keeps headless runs and `modetest` unchanged.
+
+    Still forwards state to the tray, so the icon keeps telling the truth
+    even when there is no overlay to draw it.
+    """
+
+    def __init__(self, tray: "TrayIcon | None" = None) -> None:
+        self.tray = tray
 
     def levels(self) -> LevelSink:
         return LevelSink()
 
     def set_focus_window(self, hwnd: int) -> None: ...
-    def dictation_started(self, recorder, transcriber) -> None: ...
-    def capture_ended(self) -> None: ...
-    def dictation_delivered(self, text: str) -> None: ...
-    def dictation_discarded(self, reason: str) -> None: ...
+
+    def dictation_started(self, recorder, transcriber) -> None:
+        tray = getattr(self, "tray", None)
+        if tray:
+            prefix = "loaded" if tray.loaded else "unloaded"
+            tray.set_state(f"{prefix}_listening")
+
+    def capture_ended(self) -> None:
+        tray = getattr(self, "tray", None)
+        if tray:
+            prefix = "loaded" if tray.loaded else "unloaded"
+            tray.set_state(f"{prefix}_thinking")
+
+    def dictation_delivered(self, text: str) -> None:
+        tray = getattr(self, "tray", None)
+        if tray:
+            prefix = "loaded" if tray.loaded else "unloaded"
+            tray.set_state(f"{prefix}_idle")
+
+    def dictation_discarded(self, reason: str) -> None:
+        tray = getattr(self, "tray", None)
+        if tray:
+            prefix = "loaded" if tray.loaded else "unloaded"
+            tray.set_state(f"{prefix}_idle")
 
     def open(self) -> bool:
         return False
