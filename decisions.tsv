@@ -1,0 +1,26 @@
+ts	phase	decision	why	evidence	result
+2026-11-22T00:00:00Z	investigation	Confirmed Intel Iris Xe GPU present	wmi shows Intel(R) Iris(R) Xe Graphics, 1GB RAM, driver 30.0.101.1960	python Win32_VideoController query	confirmed
+2026-11-22T00:00:00Z	investigation	Registered Intel OpenCL ICD in HKCU	OpenCL.dll loader found 1 platform after adding Intel_OpenCL_ICD64.dll to SOFTWARE\Khronos\OpenCL\Vendors	reg + ctypes clGetPlatformIDs -> 1 platform	OpenCL loader works
+2026-11-22T00:00:00Z	investigation	Intel Xe GPU visible as OpenCL device	clGetPlatformIDs=1 platform, clGetDeviceIDs=1 device	ctypes OpenCL enumeration	GPU visible to OpenCL
+2026-11-22T00:00:00Z	investigation	Direct OpenCL calls work	clCreateContext/clCreateCommandQueue/clCreateBuffer all succeed with CL_CONTEXT_PLATFORM	ctypes direct OpenCL test	OpenCL ICD functional
+2026-11-22T00:00:00Z	investigation	pywhispercpp built CPU-only — no GPU backend compiled	native pyd has zero occurrences of opencl/cuda/sycl/vulkan; use_gpu=True still logs "device 0: CPU" "no GPU found"	strings scan of _pywhispercpp.pyd + load test	blocker: needs OpenCL rebuild of whisper.cpp
+2026-11-22T00:00:00Z	investigation	No build tools or OpenVINO available	cmake/gcc/make/ninja/clang/vswhere all absent; openvino python module absent	where + import checks	cannot rebuild whisper.cpp or use OpenVINO today
+2026-11-22T00:00:00Z	build	Found all build tools in MSYS2 ucrt64	gcc/g++/mingw32-make/ninja/cmake present	where + Get-Command	confirmed
+2026-11-22T00:00:00Z	build	Built whisper.cpp with OpenCL	GGML_OPENCL=ON, embedded kernels, linked against OpenCL.dll	cmake configure + make output	success
+2026-11-22T00:00:00Z	build	Built pywhispercpp native module with OpenCL	Linked against OpenCL.dll directly (dlltool import lib was empty)	ninja build output	success — pyd loads
+2026-11-22T00:00:00Z	build	OpenCL detects Intel Iris Xe but drops it	ggml_opencl: device: 'Intel(R) Iris(R) Xe Graphics (OpenCL 3.0 NEO)' then 'drop unsupported device' — Adreno kernels enabled by default	build test output	blocker: need GGML_OPENCL_USE_ADRENO_KERNELS=OFF
+2026-11-22T00:00:00Z	build	Rebuilt with Adreno kernels off	GGML_OPENCL_USE_ADRENO_KERNELS=OFF, GGML_OPENCL_EMBED_KERNELS=OFF	ninja build output	success — pyd loads, OpenCL detects Xe
+2026-11-22T00:00:00Z	build	OpenCL context creation works in whisper.cpp	ggml_opencl: context_ptr=000002525f7673c0 err=0	debug log output	context creation succeeds
+2026-11-22T00:00:00Z	build	Crash during whisper_init_state on GPU path	Process exits with code 1 after "whisper_model_load: n_langs = 99", before whisper_init_state logs anything. Direct OpenCL calls work fine from ctypes.	debug builds with added log statements	unresolved — whisper.cpp OpenCL backend crashes during backend/state initialization on Intel Iris Xe
+2026-11-22T00:00:00Z	pivot	SYCL is correct backend for Intel Xe — not OpenCL	whisper.cpp has GGML_SYCL with GGML_SYCL_TARGET=INTEL specifically for Intel GPUs (README_sycl.md)	whisper.cpp ggml/CMakeLists.txt line 248-256, README_sycl.md	OpenCL approach abandoned, switching to SYCL
+2026-11-22T00:00:00Z	build	Intel oneAPI Base Toolkit installed to D drive	User ran installer manually; installed to D:\Program files\Intel\oneAPI	installed	confirmed
+2026-11-22T00:00:00Z	build	VS Build Tools 2026 installed	VS Build Tools at C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools	winget install Microsoft.VisualStudio.BuildTools	installed
+2026-11-22T00:00:00Z	build	VS 2026 MSVC STL expects Clang 22+, oneAPI 2025.1 has Clang 20	icpx -fsycl test: "error STL1000: Unexpected compiler version, expected Clang 22 or newer"	icpx direct compile test	blocker: need Clang version workaround
+2026-11-22T00:00:00Z	build	Added _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH define	Skips STL version mismatch check between Clang 20 and MSVC STL	build_sycl_v11.bat	workaround works
+2026-11-22T00:00:00Z	build	icx-cl compiler works with MSVC-like command line	cmake detects icx-cl as IntelLLVM, icpx as Clang	ninja configure succeeded	confirmed
+2026-11-22T00:00:00Z	build	Added /EHsc flag for exceptions	dpct helper.hpp uses throw/try but exceptions disabled	build test output	workaround works
+2026-11-22T00:00:00Z	build	Removed unsupported SYCL architecture enums	sycl_hw.cpp referenced intel_gpu_bmg_g31 and intel_gpu_wcl not in Clang 20 headers	sycl_hw.cpp edit	build proceeds
+2026-11-22T00:00:00Z	build	Added MKL include path to ggml-sycl	target_include_directories(ggml-sycl PRIVATE ${MKL_INCLUDE})	CMakeLists.txt edit	build proceeds
+2026-11-22T00:00:00Z	build	Made MKL::MKL_SYCL::BLAS optional	wrapped in if(TARGET ...) check	CMakeLists.txt edit	build proceeds
+2026-11-22T00:00:00Z	build	Added Intel runtime libs to link	libircmt.lib, svml_dispmd.lib, libdecimal.lib, libmmd.lib, libiomp5md.lib and others	CMakeLists.txt edit	build proceeds
+2026-11-23T00:00:00Z	final	Cleaned up all custom whisper.cpp SYCL build artifacts	Removed all stray Intel/runtime DLLs from D:\local-dictation\ and site-packages, deleted temp test scripts, reverted dictate.py to CPU-only pywhispercpp	all 7/7 selftest checks pass on CPU-only whisper.cpp	confirmed working
